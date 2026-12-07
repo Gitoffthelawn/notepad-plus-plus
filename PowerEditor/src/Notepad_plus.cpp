@@ -101,7 +101,6 @@ using namespace std;
 
 chrono::steady_clock::duration g_pluginsLoadingTime{};
 
-enum tb_stat {tb_saved, tb_unsaved, tb_ro, tb_monitored};
 #define DIR_LEFT true
 #define DIR_RIGHT false
 
@@ -391,8 +390,8 @@ LRESULT Notepad_plus::init(HWND hwnd)
 	_mainEditView.execute(SCI_SETCARETLINEVISIBLEALWAYS, true);
 	_subEditView.execute(SCI_SETCARETLINEVISIBLEALWAYS, true);
 
-	_mainEditView.wrap(svp._doWrap);
-	_subEditView.wrap(svp._doWrap);
+	_mainEditView.wrap(svp._doWrapByDefault);
+	_subEditView.wrap(svp._doWrapByDefault);
 
 	::SendMessage(hwnd, NPPM_INTERNAL_EDGEMULTISETSIZE, 0, 0);
 
@@ -966,6 +965,8 @@ void Notepad_plus::killAllChildren()
     _mainDocTab.destroy();
     _subDocTab.destroy();
 
+	MainFileManager.releaseAllDocuments(); // must be done before destroying the Scintilla views
+
 	_mainEditView.destroy();
     _subEditView.destroy();
 	_invisibleEditView.destroy();
@@ -1004,12 +1005,8 @@ bool Notepad_plus::saveGUIParams()
 
 	if (_findReplaceDlg.getHSelf() != NULL)
 	{
-		::GetWindowPlacement(_findReplaceDlg.getHSelf(), &posInfo);
-
-		nppGUI._findWindowPos.left = posInfo.rcNormalPosition.left;
-		nppGUI._findWindowPos.top = posInfo.rcNormalPosition.top;
-		nppGUI._findWindowPos.right = posInfo.rcNormalPosition.right;
-		nppGUI._findWindowPos.bottom = posInfo.rcNormalPosition.bottom;
+		// Screen coordinates, as expected by SetWindowPos in FindReplaceDlg::doDialog
+		::GetWindowRect(_findReplaceDlg.getHSelf(), &nppGUI._findWindowPos);
 	}
 
 	saveDockingParams();
@@ -1734,6 +1731,7 @@ void Notepad_plus::doTrim(trimOp whichPart)
 	auto mainSelCaretPos = _pEditView->execute(SCI_GETCURRENTPOS);
 	bool isEntireDoc = (mainSelAnchor == mainSelCaretPos);
 	auto docLength = _pEditView->execute(SCI_GETLENGTH);
+	auto firstVisibleLine = _pEditView->execute(SCI_GETFIRSTVISIBLELINE);
 
 	// block selection is not supported
 	if ((_pEditView->execute(SCI_GETSELECTIONMODE) == SC_SEL_RECTANGLE) || (_pEditView->execute(SCI_GETSELECTIONMODE) == SC_SEL_THIN))
@@ -1757,6 +1755,7 @@ void Notepad_plus::doTrim(trimOp whichPart)
 		_pEditView->execute(SCI_SETSEL, startPos, endPos);
 	}
 	_findReplaceDlg.processAll(ProcessReplaceAll, &env, isEntireDoc);
+	_pEditView->execute(SCI_SETFIRSTVISIBLELINE, firstVisibleLine); // keep the view, replacing in a selection scrolls to it
 
 	// restore original selection if nothing has changed
 	if (!isEntireDoc && (docLength == _pEditView->execute(SCI_GETLENGTH)))
@@ -5008,10 +5007,10 @@ bool Notepad_plus::removeBufferFromView(BufferID id, int whichOne)
 				// After closing a file choose the file to activate based on MRU list and not just last file in the list.
 				TaskListInfo taskListInfo;
 				::SendMessage(_pPublicInterface->getHSelf(), WM_GETTASKLISTINFO, reinterpret_cast<WPARAM>(&taskListInfo), 0);
-				size_t i, n = taskListInfo._tlfsLst.size();
+				size_t i, n = taskListInfo._openedDocInfoList.size();
 				for (i = 0; i < n; i++)
 				{
-					const TaskLstFnStatus& tfs = taskListInfo._tlfsLst[i];
+					const OpenedDocInfo& tfs = taskListInfo._openedDocInfoList[i];
 					if (tfs._iView != whichOne || tfs._bufID == id)
 						continue;
 					toActivate = tfs._docIndex >= active ? tfs._docIndex - 1 : tfs._docIndex;
@@ -5118,7 +5117,7 @@ void Notepad_plus::undockUserDlg()
     (ScintillaEditView::getUserDefineDlg())->display();
 }
 
-void Notepad_plus::docOpenInNewInstance(FileTransferMode mode, int x, int y)
+void Notepad_plus::docOpenInNewInstance(FileTransferMode mode, const POINT* pos)
 {
 	BufferID bufferID = _pEditView->getCurrentBufferID();
 	Buffer * buf = MainFileManager.getBufferByID(bufferID);
@@ -5132,20 +5131,12 @@ void Notepad_plus::docOpenInNewInstance(FileTransferMode mode, int x, int y)
 	cmdLine += L"\"";
 	cmdLine += L" \"$(FULL_CURRENT_PATH)\" -multiInst -nosession";
 
-	if (x)
+	if (pos)
 	{
-		wchar_t pX[10]{};
-		_itow(x, pX, 10);
 		cmdLine += L" -x";
-		cmdLine += pX;
-	}
-
-	if (y)
-	{
-		wchar_t pY[10]{};
-		_itow(y, pY, 10);
+		cmdLine += to_wstring(pos->x);
 		cmdLine += L" -y";
-		cmdLine += pY;
+		cmdLine += to_wstring(pos->y);
 	}
 
 	LangType lt = buf->getLangType();
@@ -6015,10 +6006,10 @@ bool Notepad_plus::switchToFile(BufferID id)
 	return false;
 }
 
-void Notepad_plus::getTaskListInfo(TaskListInfo *tli)
+void Notepad_plus::getTaskListInfo(TaskListInfo* tli)
 {
-	int currentNbDoc = static_cast<int32_t>(_pDocTab->nbItem());
-	int nonCurrentNbDoc = static_cast<int32_t>(_pNonDocTab->nbItem());
+	const int currentNbDoc = static_cast<int>(_pDocTab->nbItem());
+	int nonCurrentNbDoc = static_cast<int>(_pNonDocTab->nbItem());
 
 	tli->_currentIndex = 0;
 
@@ -6028,19 +6019,17 @@ void Notepad_plus::getTaskListInfo(TaskListInfo *tli)
 	for (int i = 0 ; i < currentNbDoc ; ++i)
 	{
 		BufferID bufID = _pDocTab->getBufferByIndex(i);
-		Buffer * b = MainFileManager.getBufferByID(bufID);
-		int status = b->isMonitoringOn()?tb_monitored:(b->isReadOnly()?tb_ro:(b->isDirty()?tb_unsaved:tb_saved));
-		tli->_tlfsLst.push_back(TaskLstFnStatus(currentView(), i, b->getFullPathName(), status, (void *)bufID, b->getDocColorId()));
+		const Buffer* b = FileManager::getBufferByID(bufID);
+		tli->_openedDocInfoList.emplace_back(currentView(), i, b->getFullPathName(), b->getIconStatusIdx(), bufID, b->getDocColorId());
 	}
+
 	for (int i = 0 ; i < nonCurrentNbDoc ; ++i)
 	{
 		BufferID bufID = _pNonDocTab->getBufferByIndex(i);
-		Buffer * b = MainFileManager.getBufferByID(bufID);
-		int status = b->isMonitoringOn()?tb_monitored:(b->isReadOnly()?tb_ro:(b->isDirty()?tb_unsaved:tb_saved));
-		tli->_tlfsLst.push_back(TaskLstFnStatus(otherView(), i, b->getFullPathName(), status, (void *)bufID, b->getDocColorId()));
+		const Buffer* b = FileManager::getBufferByID(bufID);
+		tli->_openedDocInfoList.emplace_back(otherView(), i, b->getFullPathName(), b->getIconStatusIdx(), bufID, b->getDocColorId());
 	}
 }
-
 
 bool Notepad_plus::goToPreviousIndicator(int indicID2Search, bool isWrap) const
 {
@@ -6641,6 +6630,7 @@ void Notepad_plus::getCurrentOpenedFiles(Session & session, bool includeUntitled
 			sfi._isMonitoring = buf->isMonitoringOn();
 			sfi._individualTabColour = docTab[k]->getIndividualTabColourId(static_cast<int>(i));
 			sfi._isRTL = buf->isRTL();
+			sfi._isWordWrap = buf->isWordWrap();
 
 			_invisibleEditView.execute(SCI_SETDOCPOINTER, 0, buf->getDocument());
 
@@ -7073,6 +7063,10 @@ void Notepad_plus::notifyBufferActivated(BufferID bufid, int view)
 		_pDocMap->setSyntaxHiliting();
 	}
 
+	// the menu and the toolbar follow the word wrap of the current document
+	checkMenuItem(IDM_VIEW_WRAP, _pEditView->isWrap());
+	_toolBar.setCheck(IDM_VIEW_WRAP, _pEditView->isWrap());
+
 	if (_pFuncList && (!_pFuncList->isClosed()) && _pFuncList->isVisible())
 	{
 		_pFuncList->reload();
@@ -7466,6 +7460,9 @@ bool Notepad_plus::reloadLang()
 
 	_accelerator.updateFullMenu();
 
+	// The menu updates above clear the Encoding marks: set them again
+	checkUnicodeMenuItems();
+
 	_scintaccelerator.updateKeys();
 
 
@@ -7614,25 +7611,15 @@ void Notepad_plus::launchClipboardHistoryPanel()
 }
 
 
-void Notepad_plus::launchDocumentListPanel(bool changeFromBtnCmd)
+void Notepad_plus::launchDocumentListPanel()
 {
 	if (!_pDocumentListPanel)
 	{
 		NppParameters& nppParams = NppParameters::getInstance();
-		int tabBarStatus = nppParams.getNppGUI()._tabStatus;
 
 		_pDocumentListPanel = new VerticalFileSwitcher;
 
-		
-		int tabIconSet = changeFromBtnCmd ? -1 : NppDarkMode::getTabIconSet(NppDarkMode::isEnabled());
-
-		if (tabIconSet == -1)
-			tabIconSet = (((tabBarStatus & TAB_ALTICONS) == TAB_ALTICONS) ? 1 : NppDarkMode::isEnabled() ? 2 : 0);
-
-		HIMAGELIST hImgLst = _mainDocTab.getImgLst(tabIconSet);
-
-
-		_pDocumentListPanel->init(_pPublicInterface->getHinst(), _pPublicInterface->getHSelf(), hImgLst);
+		_pDocumentListPanel->init(_pPublicInterface->getHinst(), _pPublicInterface->getHSelf());
 		NativeLangSpeaker *pNativeSpeaker = nppParams.getNativeLangSpeaker();
 		bool isRTL = pNativeSpeaker->isRTL();
 		DockedWidgetData	data{};
@@ -7671,37 +7658,9 @@ void Notepad_plus::launchDocumentListPanel(bool changeFromBtnCmd)
 
 void Notepad_plus::changeDocumentListIconSet(bool changeFromBtnCmd)
 {
-	//restart document list with the same icons as the DocTabs
 	if (_pDocumentListPanel)
 	{
-		if (!_pDocumentListPanel->isClosed()) // if doclist is open
-		{
-			//close the doclist
-			_pDocumentListPanel->display(false);
-
-			//clean doclist
-			_pDocumentListPanel->destroy();
-			_pDocumentListPanel = nullptr;
-
-			//relaunch with new icons
-			launchDocumentListPanel(changeFromBtnCmd);
-		}
-		else //if doclist is closed
-		{
-			//clean doclist
-			_pDocumentListPanel->destroy();
-			_pDocumentListPanel = nullptr;
-
-			//relaunch doclist with new icons and close it
-			launchDocumentListPanel(changeFromBtnCmd);
-			if (_pDocumentListPanel)
-			{
-				_pDocumentListPanel->display(false);
-				_pDocumentListPanel->setClosed(true);
-				checkMenuItem(IDM_VIEW_DOCLIST, false);
-				_toolBar.setCheck(IDM_VIEW_DOCLIST, false);
-			}
-		}
+		_pDocumentListPanel->setImageList(changeFromBtnCmd);
 	}
 }
 
@@ -8718,6 +8677,24 @@ void Notepad_plus::refreshDarkMode(bool resetStyle)
 		NppParameters& nppParams = NppParameters::getInstance();
 
 		::SendMessage(_pPublicInterface->getHSelf(), NPPM_SETEDITORBORDEREDGE, 0, nppParams.getSVP()._showBorderEdge);
+
+		// Re-pick the UDL for already-open documents: a User Defined Language with
+		// separate dark/light mode variants is otherwise only re-selected when the
+		// file is closed and reopened, not when the mode is switched (issue #18388).
+		for (size_t i = 0; i < MainFileManager.getNbBuffers(); ++i)
+		{
+			Buffer* buf = MainFileManager.getBufferByIndex(i);
+			if (buf->getLangType() == L_USER)
+			{
+				const wchar_t* ext = PathFindExtension(buf->getFullPathName());
+				if (*ext == L'.')
+				{
+					const wchar_t* langName = nppParams.getUserDefinedLangNameFromExt(ext + 1, buf->getFileName());
+					if (langName && wcscmp(langName, buf->getUserDefineLangName()) != 0)
+						buf->setLangType(L_USER, langName);
+				}
+			}
+		}
 
 		::SendMessage(_subEditView.getHSelf(), NPPM_INTERNAL_REFRESHDARKMODE, 0, 0);
 		::SendMessage(_mainEditView.getHSelf(), NPPM_INTERNAL_REFRESHDARKMODE, 0, 0);

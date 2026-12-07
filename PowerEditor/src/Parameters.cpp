@@ -1949,11 +1949,13 @@ void NppParameters::destroyInstance()
 	delete _xmlUserDoc._doc;
 	delete _pXmlUserStylerDoc._doc;
 
-	//delete _pXmlUserLangDoc; will be deleted in the vector
 	for (const auto& l : _pXmlUserLangsDoc)
 	{
+		if (l._udlXmlDoc == _pXmlUserLangDoc._doc)
+			_pXmlUserLangDoc._doc = nullptr;
 		delete l._udlXmlDoc;
 	}
+	delete _pXmlUserLangDoc._doc; // created by writeDefaultUDL(), not in the vector
 
 	if (_pXmlServerWhiteListDoc)
 	{
@@ -3244,7 +3246,7 @@ bool NppParameters::isServerAllowed(const char* path2check, bool bCaseSensitive)
 		childNode;
 		childNode = NppXml::nextSiblingElement(childNode, "ServerAllowed"))
 	{
-		const std::string allowedItem = NppXml::attribute(childNode, "name");
+		const std::string allowedItem = NppXml::attribute(childNode, "name", "");
 		if (allowedItem.empty())
 			continue;
 
@@ -3353,7 +3355,7 @@ bool NppParameters::addServerToWhiteList(const char* netpath, bool bCaseSensitiv
 		childNode;
 		childNode = NppXml::nextSiblingElement(childNode, "ServerAllowed"))
 	{
-		std::string allowedItem = NppXml::attribute(childNode, "name");
+		std::string allowedItem = NppXml::attribute(childNode, "name", "");
 		if (bCaseSensitive)
 		{
 			if (netpathServerName == allowedItem)
@@ -3633,6 +3635,7 @@ bool NppParameters::getSessionFromXmlTree(const NppXml::Document& pSessionDoc, S
 
 					sfi._individualTabColour = NppXml::intAttribute(childNode, "tabColourId", -1);
 					sfi._isRTL = getBoolAttribute(childNode, "RTL");
+					sfi._isWordWrap = getBoolAttribute(childNode, "wordWrap", _svp._doWrapByDefault);
 
 					for (NppXml::Element markNode = NppXml::firstChildElement(childNode, "Mark");
 						markNode;
@@ -4909,6 +4912,7 @@ void NppParameters::writeSession(const Session& session, const wchar_t* fileName
 				NppXml::setAttribute(fileNameNode, "originalFileLastModifTimestampHigh", vsFile._originalFileLastModifTimestamp.dwHighDateTime);
 				NppXml::setAttribute(fileNameNode, "tabColourId", vsFile._individualTabColour);
 				setBoolAttribute(fileNameNode, "RTL", vsFile._isRTL);
+				setBoolAttribute(fileNameNode, "wordWrap", vsFile._isWordWrap);
 				setBoolAttribute(fileNameNode, "tabPinned", vsFile._isPinned);
 
 				// Save this info only when it's an untitled entry
@@ -6048,8 +6052,7 @@ void NppParameters::feedGUIParameters(const NppXml::Element& element)
 		childNode = NppXml::nextSiblingElement(childNode, "GUIConfig"))
 	{
 		const char* nm = NppXml::attribute(childNode, "name");
-		if (!nm)
-			continue;
+		if (!nm) continue;
 
 		// <GUIConfig name="ColorPickerCustomColors" color0="..." ... color15="..." />
 		if (std::strcmp(nm, "ColorPickerCustomColors") == 0)
@@ -6878,16 +6881,19 @@ void NppParameters::feedGUIParameters(const NppXml::Element& element)
 			_nppGUI._openSaveDir = getRangeDefaultAttribute(childNode, "value", dir_followCurrent, dir_userDef, _nppGUI._openSaveDir);
 
 			const std::wstring path = string2wstring(NppXml::attribute(childNode, "defaultDirPath", ""));
+
 			if (!path.empty())
 			{
-				std::wcsncpy(_nppGUI._defaultDir, path.c_str(), MAX_PATH);
-				::ExpandEnvironmentStrings(_nppGUI._defaultDir, _nppGUI._defaultDirExp, MAX_PATH);
+				::wcsncpy_s(_nppGUI._defaultDir, MAX_PATH, path.c_str(), _TRUNCATE);
+				DWORD n = ::ExpandEnvironmentStrings(_nppGUI._defaultDir, _nppGUI._defaultDirExp, MAX_PATH);
+				if (n == 0 || n > MAX_PATH)
+					_nppGUI._defaultDirExp[0] = L'\0';
 			}
 
 			const std::wstring lastPath = string2wstring(NppXml::attribute(childNode, "lastUsedDirPath", ""));
 			if (!lastPath.empty())
 			{
-				std::wcsncpy(_nppGUI._lastUsedDir, lastPath.c_str(), MAX_PATH);
+				::wcsncpy_s(_nppGUI._lastUsedDir, MAX_PATH, lastPath.c_str(), _TRUNCATE);
 			}
 		}
 		// <GUIConfig name="titleBar" short="no" />
@@ -7294,7 +7300,7 @@ void NppParameters::feedScintillaParam(const NppXml::Element& element)
 	_svp._wrapSymbolShow = getBoolAttribute(element, "wrapSymbolShow", _svp._wrapSymbolShow, STR_BOOL_SHOWHIDE);
 
 	// Do Wrap
-	_svp._doWrap = getBoolAttribute(element, "Wrap");
+	_svp._doWrapByDefault = getBoolAttribute(element, "Wrap");
 
 	// Do Edge
 	_svp._isEdgeBgMode = getBoolAttribute(element, "isEdgeBgMode");
@@ -7589,7 +7595,7 @@ bool NppParameters::writeScintillaParams()
 	setBoolAttribute(scintNode, "selectedTextForegroundSingleColor", _svp._selectedTextForegroundSingleColor);
 	setBoolAttribute(scintNode, "disableAdvancedScrolling", _svp._disableAdvancedScrolling);
 	setBoolAttribute(scintNode, "wrapSymbolShow", _svp._wrapSymbolShow, STR_BOOL_SHOWHIDE);
-	setBoolAttribute(scintNode, "Wrap", _svp._doWrap);
+	setBoolAttribute(scintNode, "Wrap", _svp._doWrapByDefault);
 	setBoolAttribute(scintNode, "borderEdge", _svp._showBorderEdge);
 
 	std::string edgeColumnPosStr;
@@ -7646,8 +7652,7 @@ void NppParameters::createXmlTreeFromGUIParams()
 			childNode = NppXml::nextSiblingElement(childNode, "GUIConfig"))
 		{
 			const char* nm = NppXml::attribute(childNode, "name");
-			if (!nm)
-				continue;
+			if (!nm) continue;
 
 			if (std::strcmp(nm, "DockingManager") == 0)
 			{

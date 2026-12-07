@@ -93,7 +93,7 @@ struct SortTaskListPred final
 		_views[SUB_VIEW] = &s;
 	}
 
-	bool operator()(const TaskLstFnStatus &l, const TaskLstFnStatus &r) const {
+	bool operator()(const OpenedDocInfo &l, const OpenedDocInfo &r) const {
 		BufferID lID = _views[l._iView]->getBufferByIndex(l._docIndex);
 		BufferID rID = _views[r._iView]->getBufferByIndex(r._docIndex);
 		Buffer * bufL = MainFileManager.getBufferByID(lID);
@@ -845,6 +845,17 @@ LRESULT Notepad_plus::process(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPa
 			break;
 		}
 
+		case WM_GETMINMAXINFO:
+		{
+			::DefWindowProc(hwnd, message, wParam, lParam);
+
+			NppGUI& nppGUI = nppParam.getNppGUI();
+			MINMAXINFO* mmi = reinterpret_cast<MINMAXINFO*>(lParam);
+			mmi->ptMinTrackSize.x += DPIManagerV2::scale((nppGUI._tabStatus & TAB_PINBUTTON) ? g_TabWidthButton : g_TabWidth, DPIManagerV2::getDpiForWindow(hwnd));
+			mmi->ptMinTrackSize.y += DPIManagerV2::scale((nppGUI._tabStatus & TAB_REDUCE) ? g_TabHeight : g_TabHeightLarge, DPIManagerV2::getDpiForWindow(hwnd));
+			return TRUE;
+		}
+
 		case WM_MOVE:
 		{
 			// Close AutoComplete and CallTip
@@ -873,6 +884,11 @@ LRESULT Notepad_plus::process(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPa
 			break;
 		}
 
+		// The algorithm to protect against malicious COPYDATA messages is as follows:
+		// 1. Verify the sender's HWND belongs to a trusted process (another Notepad++ instance with the same binary path and at least Medium integrity level).
+		// 2. To prevent tampering, compute a digest of the received data and send a confirmation message back to the sender.
+		// 3. Wait for a response from the sender confirming the integrity of the data.
+		// 4. If the confirmation is received and valid, process the data; otherwise, reject it.
 		case WM_COPYDATA:
 		{
 			if (lParam == 0)
@@ -888,15 +904,42 @@ LRESULT Notepad_plus::process(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPa
 			if (pCopyData->lpData == nullptr || pCopyData->cbData == 0)
 				return TRUE; // invalid
 
+			//----------------------------------------------------------------------------------------//
+			// If we receive a confirmation request,
+			// from another instance of Notepad++ that we previously sent an IPC message to:
+			// When Drag & Drop is performed from this instance to another one,
+			// the target instance sends a integrity confirmation request back to the source instance
+			//----------------------------------------------------------------------------------------//
 			if (pCopyData->dwData == NPP_COPYDATA_CONFIRM)
+			{
+				// Check if the message is a confirmation of a previously sent IPC message
+				if (pCopyData->cbData == sizeof(NppDigest))
+				{
+					// Find the digest matches any of the pending IPC digests
+					if (_dragNdropIpcDigests.size() == 1) // We only expect one pending digest at a time for drag & drop operations between 2 instances of Notepad++
+					{
+						// If the digest matches, remove it from the pending list and return a confirmation code
+						if (memcmp(_dragNdropIpcDigests[0].data(), pCopyData->lpData, sizeof(NppDigest)) == 0)
+						{
+							_dragNdropIpcDigests.erase(_dragNdropIpcDigests.begin());
+							return NPP_CONFIRM_MAGIC;
+						}
+					}
+				}
 				return TRUE;
+			}
+
+			//----------------------------------------------------------------------------------------//
+			// Otherwise: we received a normal IPC message from another instance of Notepad++
+			// (Usually via NppShell or command line with parameters)
+			//----------------------------------------------------------------------------------------//
 
 			// Ensure the data integrity via digest check
 			NppDigest dg;
 			if (!nppCopyDataDigest(pCopyData->dwData, pCopyData->lpData, pCopyData->cbData, dg))
 				return TRUE;
 
-			// Send back a confirmation message to the sender, so it can verify the integrity of the data
+			// Send back a confirmation request to the sender, so it can verify the integrity of the data
 			// Note: we will wait for the response NPP_CONFIRM_MAGIC for 1 second, then we will give up and ignore the data
 			COPYDATASTRUCT q { NPP_COPYDATA_CONFIRM, static_cast<DWORD>(dg.size()), dg.data() };
 			DWORD_PTR res = 0;
@@ -1329,10 +1372,10 @@ LRESULT Notepad_plus::process(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPa
 
 			if (lParam != 0)
 			{
-				for (size_t idx = 0; idx < tli->_tlfsLst.size(); ++idx)
+				for (size_t idx = 0; idx < tli->_openedDocInfoList.size(); ++idx)
 				{
-					if (tli->_tlfsLst[idx]._iView == currentView() &&
-						tli->_tlfsLst[idx]._docIndex == _pDocTab->getCurrentTabIndex())
+					if (tli->_openedDocInfoList[idx]._iView == currentView() &&
+						tli->_openedDocInfoList[idx]._docIndex == _pDocTab->getCurrentTabIndex())
 					{
 						tli->_currentIndex = static_cast<int>(idx);
 						break;
@@ -1344,14 +1387,14 @@ LRESULT Notepad_plus::process(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPa
 			if (nppParam.getNppGUI()._styleMRU)
 			{
 				tli->_currentIndex = 0;
-				std::sort(tli->_tlfsLst.begin(),tli->_tlfsLst.end(),SortTaskListPred(_mainDocTab,_subDocTab));
+				std::sort(tli->_openedDocInfoList.begin(),tli->_openedDocInfoList.end(),SortTaskListPred(_mainDocTab,_subDocTab));
 			}
 			else
 			{
-				for (size_t idx = 0; idx < tli->_tlfsLst.size(); ++idx)
+				for (size_t idx = 0; idx < tli->_openedDocInfoList.size(); ++idx)
 				{
-					if (tli->_tlfsLst[idx]._iView == currentView() &&
-					    tli->_tlfsLst[idx]._docIndex == _pDocTab->getCurrentTabIndex())
+					if (tli->_openedDocInfoList[idx]._iView == currentView() &&
+					    tli->_openedDocInfoList[idx]._docIndex == _pDocTab->getCurrentTabIndex())
 					{
 						tli->_currentIndex = static_cast<int>(idx);
 						break;
@@ -4031,8 +4074,6 @@ LRESULT Notepad_plus::process(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPa
 			_subDocTab.setPinBtnImageList();
 			::SendMessage(_pPublicInterface->getHSelf(), NPPM_INTERNAL_REDUCETABBAR, 0, 0);
 
-			changeDocumentListIconSet(false);
-
 			_statusBar.setPartWidth(STATUSBAR_DOC_SIZE, DPIManagerV2::scale(220, dpi));
 			_statusBar.setPartWidth(STATUSBAR_CUR_POS, DPIManagerV2::scale(260, dpi));
 			_statusBar.setPartWidth(STATUSBAR_EOF_FORMAT, DPIManagerV2::scale(110, dpi));
@@ -4561,11 +4602,33 @@ LRESULT Notepad_plus::process(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPa
 						if (nmdlg->nItems != _pDocTab->nbItem())	//sanity check, if mismatch just abort
 							break;
 
+						bool askedRemovePinned = false;
+
 						//Collect all buffers
 						std::vector<BufferID> tempBufs;
 						for (unsigned int i = 0; i < nmdlg->nItems; ++i)
 						{
-							tempBufs.push_back(_pDocTab->getBufferByIndex(i));
+							BufferID buf = _pDocTab->getBufferByIndex(i);
+							if (buf->isPinned())
+							{
+								if (!askedRemovePinned)
+								{
+									askedRemovePinned = true;
+
+									if (_nativeLangSpeaker.messageBox("UnPin2Sort",
+										_pPublicInterface->getHSelf(),
+										L"Cannot sort pinned files. Unpin all pinned files firstly?",
+										L"Sort tabs question",
+										MB_YESNO | MB_ICONQUESTION) == IDNO)
+									{
+										return TRUE;
+									}
+								}
+
+								//Unpin the buffer
+								buf->setPinned(false);
+							}
+							tempBufs.push_back(buf);
 						}
 						//Reset buffers
 						for (unsigned int i = 0; i < nmdlg->nItems; ++i)

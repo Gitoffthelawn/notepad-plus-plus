@@ -1041,6 +1041,7 @@ Translation note:
 					<Item id="6245" name="Enable virtual space"/>
 					<Item id="6214" name="Enable Copy/Cut Line without selection"/>
 					<Item id="6266" name="Disable selected text drag-and-drop"/>
+					<Item id="6280" name="Enable word wrap by default for each document"/>
 					<Item id="6225" name="Apply custom color to selected text foreground"/>
 					<Item id="6651" name="Current Line Indicator"/>
 					<Item id="6652" name="None"/>
@@ -1648,6 +1649,7 @@ For security reasons, please review the opened shortcuts.xml. If the file conten
 			<SymlinkLoadingWarning title="Warning: Symlink Loading May Cause Freeze" message="Enabling symlink loading in Folder as Workspace may cause Notepad++ to enter an infinite loop and freeze.
 This can happen when directory symlinks resolve to parent folders or form circular references.
 Proceed only if you understand the risks."/>
+			<UnPin2Sort title="Sort tabs question" message="Cannot sort pinned files. Unpin all pinned files firstly?"/>
 		</MessageBox>
 		<ClipboardHistory>
 			<PanelTitle name="Clipboard History"/>

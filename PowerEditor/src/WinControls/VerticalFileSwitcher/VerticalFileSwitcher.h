@@ -19,9 +19,6 @@
 
 #include <windows.h>
 
-#include <shlwapi.h>
-
-#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -50,9 +47,9 @@ class VerticalFileSwitcher : public DockingDlgInterface {
 public:
 	VerticalFileSwitcher() : DockingDlgInterface(IDD_DOCLIST) {}
 
-	void init(HINSTANCE hInst, HWND hPere, HIMAGELIST hImaLst) {
+	void init(HINSTANCE hInst, HWND hPere) override {
 		DockingDlgInterface::init(hInst, hPere);
-		_hImaLst = hImaLst;
+		setImageList();
 	}
 
 	void display(bool toShow = true) const override;
@@ -62,9 +59,9 @@ public:
 	}
 
 	//Activate document in scintilla by using the internal index
-	void activateDoc(TaskLstFnStatus *tlfs) const;
+	void activateDoc(OpenedDocInfo *odi) const;
 
-	void closeDoc(TaskLstFnStatus *tlfs) const;
+	void closeDoc(OpenedDocInfo *odi) const;
 
 	int newItem(BufferID bufferID, int iView) {
 		return _fileListView.newItem(bufferID, iView);
@@ -114,39 +111,14 @@ public:
 		}
 	}
 
-	void setBackgroundColor(COLORREF bgColour) override {
-		_fileListView.setBackgroundColor(bgColour);
-		
-		auto r = GetRValue(bgColour);
-		auto g = GetGValue(bgColour);
-		auto b = GetBValue(bgColour);
-
-		static constexpr int luminenceIncrementBy = 333; // 33.3 %
-
-		// main color is blue
-		// but difference must be high
-		// can have similar blue color as header
-		static constexpr int difference = 12;
-		const auto bAdjusted = static_cast<BYTE>(std::max<int>(0, static_cast<int>(b) - difference));
-		if (bAdjusted > r && bAdjusted > g)
-		{
-			// using values from NppDarkMode.cpp
-			// from double calculatePerceivedLighness(COLORREF c)
-			// double luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-			// values multiplied by 1024 and then shift result by 10 - "fake" divide by 1024
-			// for performance
-			const auto grayscale = static_cast<BYTE>((r * 218 + g * 732 + b * 74) >> 10);
-			_bgColor = ::ColorAdjustLuma(RGB(grayscale, grayscale, grayscale), luminenceIncrementBy, TRUE);
-		}
-		else
-		{
-			_bgColor = ::ColorAdjustLuma(bgColour, luminenceIncrementBy, TRUE);
-		}
-	}
+	void setBackgroundColor(COLORREF bgColour) override;
 
 	void setForegroundColor(COLORREF fgColour) override {
 		_fileListView.setForegroundColor(fgColour);
 	}
+
+	bool setImageList(bool changeIconSet = true);
+
 protected:
 	HMENU _hGlobalMenu = nullptr;
 	intptr_t CALLBACK run_dlgProc(UINT message, WPARAM wParam, LPARAM lParam) override;
@@ -155,19 +127,18 @@ protected:
 
 private:
 	bool colHeaderRClick = false;
-	int _lastSortingColumn = 0;
+	int _lastSortingColumn = -1;
 	SortDirection _lastSortingDirection = SortDirection::NONE;
 	VerticalFileSwitcherListView _fileListView;
 	HIMAGELIST _hImaLst = nullptr;
 
-	using DockingDlgInterface::init;
-
 	static COLORREF _bgColor;
-	static LRESULT listViewNotifyCustomDraw(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam);
+	static LRESULT listViewNotifyCustomDraw(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam, const VerticalFileSwitcherListView& flv);
 	static LRESULT CALLBACK FileSwitcherNotifySubclass(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam, UINT_PTR uIdSubclass, DWORD_PTR dwRefData);
 	static LRESULT CALLBACK ListViewParentNotifyProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam, UINT_PTR uIdSubclass, DWORD_PTR dwRefData);
 
 	void onDpiChanged([[maybe_unused]] UINT prevDpi) override {
 		setFontForChild(_fileListView.getHSelf());
+		setImageList(false);
 	}
 };

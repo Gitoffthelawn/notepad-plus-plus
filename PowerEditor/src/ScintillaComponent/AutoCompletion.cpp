@@ -326,6 +326,15 @@ bool AutoCompletion::showAutoComplete(AutocompleteType autocType, bool autoInser
 	{
 		if (len >= _keyWordMaxLen)
 			return false;
+
+		// Don't let Scintilla process the whole list if no entry can match
+		std::string beginChars(len + 1, '\0');
+		_pEditView->getGenericText(beginChars.data(), len + 1, startPos, curPos);
+		const auto isMatch = [&](const std::string& kw) {
+			return _ignoreCase ? ::_strnicmp(kw.c_str(), beginChars.c_str(), len) == 0 : kw.compare(0, len, beginChars.c_str()) == 0;
+		};
+		if (std::none_of(_keyWordArray.begin(), _keyWordArray.end(), isMatch))
+			return false;
 	}
 	else
 	{
@@ -364,8 +373,7 @@ bool AutoCompletion::showAutoComplete(AutocompleteType autocType, bool autoInser
 
 				if (_ignoreCase)
 				{
-					const std::string kwSufix = _keyWordArray[i].substr(0, len);
-					compareResult = ::_stricmp(beginChars, kwSufix.c_str());
+					compareResult = ::_strnicmp(_keyWordArray[i].c_str(), beginChars, len);
 				}
 				else
 				{
@@ -671,7 +679,9 @@ void AutoCompletion::showPathCompletion()
 	_pEditView->execute(SCI_AUTOCSETSEPARATOR, static_cast<WPARAM>('\n'));
 	_pEditView->execute(SCI_AUTOCSETIGNORECASE, true);
 	_pEditView->execute(SCI_AUTOCSETCASEINSENSITIVEBEHAVIOUR, true);
-	_pEditView->showAutoCompletion(rawPath.length(), wstring2string(autoCompleteEntries, CP_UTF8));
+	_pEditView->execute(SCI_AUTOCSETORDER, SC_ORDER_CUSTOM); // the file list is not sorted the way Scintilla compares
+	_pEditView->showAutoCompletion(wstring2string(rawPath, CP_UTF8).length(), wstring2string(autoCompleteEntries, CP_UTF8));
+	_pEditView->execute(SCI_AUTOCSETORDER, SC_ORDER_PRESORTED);
 	return;
 }
 

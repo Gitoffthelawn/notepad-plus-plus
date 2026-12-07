@@ -20,8 +20,10 @@
 #include <windows.h>
 
 #include <commctrl.h>
+#include <shlwapi.h>
 #include <windowsx.h>
 
+#include <algorithm>
 #include <string>
 
 #include "Buffer.h"
@@ -116,7 +118,7 @@ void VerticalFileSwitcher::startColumnSort()
 	updateHeaderArrow();
 }
 
-LRESULT VerticalFileSwitcher::listViewNotifyCustomDraw(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
+LRESULT VerticalFileSwitcher::listViewNotifyCustomDraw(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam, const VerticalFileSwitcherListView& flv)
 {
 	auto lplvcd = reinterpret_cast<LPNMLVCUSTOMDRAW>(lParam);
 
@@ -145,7 +147,7 @@ LRESULT VerticalFileSwitcher::listViewNotifyCustomDraw(HWND hWnd, UINT uMsg, WPA
 			const bool isSelected = ListView_GetItemState(hList, lplvcd->nmcd.dwItemSpec, LVIS_SELECTED) == LVIS_SELECTED;
 			const bool isHot = (lplvcd->nmcd.uItemState & CDIS_HOT) == CDIS_HOT;
 
-			const int colorID = reinterpret_cast<TaskLstFnStatus*>(lplvcd->nmcd.lItemlParam)->_docColor;
+			const int colorID = flv.getDocColor(lplvcd->nmcd.dwItemSpec);
 
 			COLORREF bgColor = 0xFFFFFF;
 			bool applyColor = false;
@@ -233,7 +235,7 @@ LRESULT CALLBACK VerticalFileSwitcher::FileSwitcherNotifySubclass(
 	DWORD_PTR dwRefData
 )
 {
-	auto vfs = reinterpret_cast<VerticalFileSwitcher*>(dwRefData);
+	const VerticalFileSwitcher* vfs = reinterpret_cast<VerticalFileSwitcher*>(dwRefData);
 
 	switch (uMsg)
 	{
@@ -250,9 +252,9 @@ LRESULT CALLBACK VerticalFileSwitcher::FileSwitcherNotifySubclass(
 			{
 				case NM_CUSTOMDRAW:
 				{
-					if (nmhdr->hwndFrom == vfs->_fileListView.getHSelf())
+					if (nmhdr->idFrom == IDC_LIST_DOCLIST)
 					{
-						return VerticalFileSwitcher::listViewNotifyCustomDraw(hWnd, uMsg, wParam, lParam);
+						return VerticalFileSwitcher::listViewNotifyCustomDraw(hWnd, uMsg, wParam, lParam, vfs->_fileListView);
 					}
 					break;
 				}
@@ -261,6 +263,119 @@ LRESULT CALLBACK VerticalFileSwitcher::FileSwitcherNotifySubclass(
 		}
 	}
 	return DefSubclassProc(hWnd, uMsg, wParam, lParam);
+}
+
+void VerticalFileSwitcher::setBackgroundColor(COLORREF bgColour)
+{
+	_fileListView.setBackgroundColor(bgColour);
+
+	auto r = GetRValue(bgColour);
+	auto g = GetGValue(bgColour);
+	auto b = GetBValue(bgColour);
+
+	NppParameters& nppParam = NppParameters::getInstance();
+	if ((nppParam.getNppGUI()._tabStatus & TAB_ALTICONS) == 0 && NppDarkMode::isEnabled())
+	{
+		static constexpr double lightnessThreshold = 50.0 - 3.0;
+		setImageList((NppDarkMode::calculatePerceivedLightness(bgColour) < lightnessThreshold)
+			!= (NppDarkMode::calculatePerceivedLightness(_bgColor) < lightnessThreshold));
+	}
+
+	static constexpr int luminenceIncrementBy = 333; // 33.3 %
+
+	// main color is blue
+	// but difference must be high
+	// can have similar blue color as header
+	static constexpr int difference = 12;
+	const auto bAdjusted = static_cast<BYTE>(std::max<int>(0, static_cast<int>(b) - difference));
+	if (bAdjusted > r && bAdjusted > g)
+	{
+		// using values from NppDarkMode.cpp
+		// from double calculatePerceivedLighness(COLORREF c)
+		// double luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+		// values multiplied by 1024 and then shift result by 10 - "fake" divide by 1024
+		// for performance
+		const auto grayscale = static_cast<BYTE>((r * 218 + g * 732 + b * 74) >> 10);
+		_bgColor = ::ColorAdjustLuma(RGB(grayscale, grayscale, grayscale), luminenceIncrementBy, TRUE);
+	}
+	else
+	{
+		_bgColor = ::ColorAdjustLuma(bgColour, luminenceIncrementBy, TRUE);
+	}
+}
+
+bool VerticalFileSwitcher::setImageList(bool changeIconSet)
+{
+	static constexpr std::array lightIcoIDs{ IDI_SAVED_ICON, IDI_UNSAVED_ICON, IDI_READONLY_ICON, IDI_READONLYSYS_ICON, IDI_MONITORING_ICON };
+	static constexpr std::array darkIcoIDs{ IDI_SAVED_DM_ICON, IDI_UNSAVED_DM_ICON, IDI_READONLY_DM_ICON, IDI_READONLYSYS_DM_ICON, IDI_MONITORING_DM_ICON };
+	static constexpr std::array altIcoIDs{ IDI_SAVED_ALT_ICON, IDI_UNSAVED_ALT_ICON, IDI_READONLY_ALT_ICON, IDI_READONLYSYS_ALT_ICON, IDI_MONITORING_ICON };
+
+	auto getImageIds = [&]()
+	{
+		NppParameters& nppParam = NppParameters::getInstance();
+		if ((nppParam.getNppGUI()._tabStatus & TAB_ALTICONS) != 0)
+		{
+			return &altIcoIDs;
+		}
+
+		if (NppDarkMode::isEnabled() && NppDarkMode::isThemeDark())
+		{
+			return &darkIcoIDs;
+		}
+
+		return &lightIcoIDs;
+	};
+
+	const int nbImage = static_cast<int>(lightIcoIDs.size());
+
+	const int imgSize = g_TabIconSize;
+	const int dpiImgSize = DPIManagerV2::scale(imgSize, _hSelf);
+
+	if (_hImaLst != nullptr)
+	{
+		int prevImageSize = 0;
+		::ImageList_GetIconSize(_hImaLst, &prevImageSize, nullptr);
+		if (prevImageSize == dpiImgSize && !changeIconSet)
+		{
+			return false;
+		}
+	}
+
+	HIMAGELIST hImgLstNew = ::ImageList_Create(dpiImgSize, dpiImgSize, ILC_COLOR32 | ILC_MASK, nbImage, 0);
+	if (hImgLstNew == nullptr)
+	{
+		return false;
+	}
+
+	for (const int id : *getImageIds())
+	{
+		HICON hIcon = nullptr;
+		DPIManagerV2::loadIcon(_hInst, MAKEINTRESOURCE(id), dpiImgSize, dpiImgSize, &hIcon, LR_LOADMAP3DCOLORS | LR_LOADTRANSPARENT);
+
+		if (hIcon == nullptr)
+		{
+			::ImageList_Destroy(hImgLstNew);
+			return false;
+		}
+
+		const int icoIdx = ::ImageList_AddIcon(hImgLstNew, hIcon);
+		::DestroyIcon(hIcon);
+		if (icoIdx == -1)
+		{
+			::ImageList_Destroy(hImgLstNew);
+			return false;
+		}
+	}
+
+	HIMAGELIST hImgLstOld = _fileListView.setImageList(hImgLstNew);
+	_hImaLst = hImgLstNew;
+
+	if (hImgLstOld != nullptr && hImgLstOld != hImgLstNew)
+	{
+		::ImageList_Destroy(hImgLstOld);
+	}
+
+	return true;
 }
 
 intptr_t CALLBACK VerticalFileSwitcher::run_dlgProc(UINT message, WPARAM wParam, LPARAM lParam)
@@ -308,14 +423,10 @@ intptr_t CALLBACK VerticalFileSwitcher::run_dlgProc(UINT message, WPARAM wParam,
 					if (hitInfo.iItem != -1)
 					{
 						// Get the actual item info from the ID
-						LVITEM item{};
-						item.mask = LVIF_PARAM;
-						item.iItem = hitInfo.iItem;
-						ListView_GetItem(_fileListView.getHSelf(), &item);
-						auto* tlfs = reinterpret_cast<TaskLstFnStatus*>(item.lParam);
+						auto odi = _fileListView.getOpenedDocInfo(static_cast<size_t>(hitInfo.iItem));
 
 						// Close the document
-						closeDoc(tlfs);
+						closeDoc(odi);
 
 						return TRUE;
 					}
@@ -358,13 +469,8 @@ intptr_t CALLBACK VerticalFileSwitcher::run_dlgProc(UINT message, WPARAM wParam,
 					if (i == -1 || i >= nbItem)
 						return TRUE;
 
-					LVITEM item{};
-					item.mask = LVIF_PARAM;
-					item.iItem = i;
-					ListView_GetItem(reinterpret_cast<LPNMHDR>(lParam)->hwndFrom, &item);
-					auto tlfs = reinterpret_cast<TaskLstFnStatus*>(item.lParam);
-
-					activateDoc(tlfs);
+					auto odi = _fileListView.getOpenedDocInfo(static_cast<size_t>(i));
+					activateDoc(odi);
 					return TRUE;
 				}
 
@@ -387,13 +493,8 @@ intptr_t CALLBACK VerticalFileSwitcher::run_dlgProc(UINT message, WPARAM wParam,
 						if (i == -1 || i >= nbItem)
 							return TRUE;
 
-						LVITEM item{};
-						item.mask = LVIF_PARAM;
-						item.iItem = i;
-						ListView_GetItem(reinterpret_cast<LPNMHDR>(lParam)->hwndFrom, &item);
-						auto tlfs = reinterpret_cast<TaskLstFnStatus*>(item.lParam);
-
-						activateDoc(tlfs);
+						auto odi = _fileListView.getOpenedDocInfo(static_cast<size_t>(i));
+						activateDoc(odi);
 					}
 
 					if (nbSelectedFiles() >= 1)
@@ -468,12 +569,8 @@ intptr_t CALLBACK VerticalFileSwitcher::run_dlgProc(UINT message, WPARAM wParam,
 							if (i == -1)
 								return TRUE;
 
-							LVITEM item{};
-							item.mask = LVIF_PARAM;
-							item.iItem = i;	
-							ListView_GetItem(reinterpret_cast<LPNMHDR>(lParam)->hwndFrom, &item);
-							auto tlfs = reinterpret_cast<TaskLstFnStatus*>(item.lParam);
-							activateDoc(tlfs);
+							auto odi = _fileListView.getOpenedDocInfo(static_cast<size_t>(i));
+							activateDoc(odi);
 							return TRUE;
 						}
 						default:
@@ -518,6 +615,11 @@ intptr_t CALLBACK VerticalFileSwitcher::run_dlgProc(UINT message, WPARAM wParam,
 		{
 			_fileListView.destroy();
 			::DestroyMenu(_hGlobalMenu);
+			if (_hImaLst != nullptr)
+			{
+				::ImageList_Destroy(_hImaLst);
+				_hImaLst = nullptr;
+			}
 			break;
 		}
 
@@ -587,10 +689,10 @@ void VerticalFileSwitcher::display(bool toShow) const
 	_fileListView.ensureVisibleCurrentItem();	// without this call the current item may stay above visible area after the program startup
 }
 
-void VerticalFileSwitcher::activateDoc(TaskLstFnStatus *tlfs) const
+void VerticalFileSwitcher::activateDoc(OpenedDocInfo *odi) const
 {
-	int view = tlfs->_iView;
-	BufferID bufferID = static_cast<BufferID>(tlfs->_bufID);
+	int view = odi->_iView;
+	BufferID bufferID = static_cast<BufferID>(odi->_bufID);
 	
 	auto currentView = ::SendMessage(_hParent, NPPM_GETCURRENTVIEW, 0, 0);
 	BufferID currentBufID = reinterpret_cast<BufferID>(::SendMessage(_hParent, NPPM_GETCURRENTBUFFERID, 0, 0));
@@ -605,10 +707,10 @@ void VerticalFileSwitcher::activateDoc(TaskLstFnStatus *tlfs) const
 	::SendMessage(_hParent, NPPM_ACTIVATEDOC, view2set, index2Switch);
 }
 
-void VerticalFileSwitcher::closeDoc(TaskLstFnStatus *tlfs) const
+void VerticalFileSwitcher::closeDoc(OpenedDocInfo *odi) const
 {
-	int view = tlfs->_iView;
-	BufferID bufferID = static_cast<BufferID>(tlfs->_bufID);
+	int view = odi->_iView;
+	BufferID bufferID = static_cast<BufferID>(odi->_bufID);
 		
 	const auto docPosInfo = static_cast<int>(::SendMessage(_hParent, NPPM_GETPOSFROMBUFFERID, reinterpret_cast<WPARAM>(bufferID), view));
 	int view2set = docPosInfo >> 30;
